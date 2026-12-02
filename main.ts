@@ -337,13 +337,64 @@ function probeTopK(p, grid, S, comb, K) {
   return 'stuck';
 }
 
+// ---------- full probing (small puzzles) ----------
+// Tries both values of every unknown cell, pass after pass: a value that
+// contradicts proves the other, and cells both trials agree on are proven.
+// On some puzzles this collapses the unknowns to a handful; on others it
+// proves almost nothing, so it runs only for small puzzles (see driver).
+function probeAll(p, grid, S) {
+  const n = grid.length;
+  for (let pass = 0; pass < 6; pass++) {
+    let moved = false;
+    for (let cell = 0; cell < n; cell++) {
+      if (grid[cell] !== U) continue;
+      if (S.work > S.budget || S.gwork > S.gbudget) return 'stuck';
+      const trials = [];
+      for (const v of [F, E]) {
+        const g = grid.slice();
+        g[cell] = v;
+        const [rd, cd] = cellDirty(p, cell);
+        trials.push({ g, st: propagate(p, g, S, rd, cd) });
+        if (trials.at(-1).st === 'solved') { grid.set(g); return 'solved'; }
+      }
+      const [a, b] = trials;
+      if (a.st === 'contradiction' && b.st === 'contradiction') return 'contradiction';
+      if (a.st === 'contradiction') { grid.set(b.g); moved = true; }
+      else if (b.st === 'contradiction') { grid.set(a.g); moved = true; }
+      else {
+        let agreed = false;
+        for (let i = 0; i < n; i++) {
+          if (grid[i] === U && a.g[i] !== U && a.g[i] === b.g[i]) { grid[i] = a.g[i]; agreed = true; }
+        }
+        if (agreed) {
+          moved = true;
+          // The agreed cells can unlock more: propagate at once.
+          const [rd2, cd2] = allDirty(p);
+          const r = propagate(p, grid, S, rd2, cd2);
+          if (r === 'solved') return 'solved';
+          if (r === 'contradiction') return 'contradiction';
+          if (S.work > S.budget || S.gwork > S.gbudget) return 'stuck';
+        }
+      }
+      if (S.work > S.budget || S.gwork > S.gbudget) return 'stuck';
+    }
+    if (!moved) break;
+    const [rd2, cd2] = allDirty(p);
+    const r = propagate(p, grid, S, rd2, cd2);
+    if (r === 'solved') return 'solved';
+    if (r === 'contradiction') return 'contradiction';
+    if (S.work > S.budget || S.gwork > S.gbudget) return 'stuck';
+  }
+  return 'stuck';
+}
+
 // ---------- search ----------
 // Beliefs are expensive, so they are refreshed only every REFRESH levels
 // (warm-started from the parent's) and the ranking is reused in between:
 // a branch cell costs a propagation, not a belief propagation. Probing
 // runs at refresh nodes only. Branching takes the most biased remaining
 // unknown cell, likely value first; a wrong guess backtracks.
-const REFRESH = 25;
+const REFRESH = 30;
 
 function dfs(p, grid, S, depth, rd, cd, rowB, colB, comb) {
   const n = grid.length;
@@ -354,10 +405,10 @@ function dfs(p, grid, S, depth, rd, cd, rowB, colB, comb) {
   if (comb === null || depth % REFRESH === 0) {
     const rb = rowB.slice(), cb = colB.slice();
     const comb2 = new Float64Array(n);
-    const br = computeBeliefs(p, grid, rb, cb, comb2, depth === 0 ? 12 : 4, S);
+    const br = computeBeliefs(p, grid, rb, cb, comb2, depth === 0 ? 12 : 3, S);
     if (br <= 0) return null; // contradiction, or budget spent inside beliefs
     comb = comb2; rowB = rb; colB = cb;
-    const pr = probeTopK(p, grid, S, comb, 6);
+    const pr = probeTopK(p, grid, S, comb, 4);
     if (pr === 'solved') return grid;
     if (pr === 'contradiction') return null;
     if (pr === 'progress') {
@@ -395,7 +446,22 @@ function solvePuzzle(p, budget, G) {
   const rowB = new Float64Array(n).fill(0.5);
   const colB = new Float64Array(n).fill(0.5);
   const [rd, cd] = allDirty(p);
-  const solved = dfs(p, grid, S, 0, rd, cd, rowB, colB, null);
+  let st = propagate(p, grid, S, rd, cd);
+  let solved = st === 'solved' ? grid : null;
+  // Full probing collapses some small puzzles to a handful of unknowns.
+  if (!solved && st !== 'contradiction' && n <= 2500) {
+    const pr = probeAll(p, grid, S);
+    if (pr === 'solved') solved = grid;
+    else if (pr !== 'contradiction') {
+      const [rd2, cd2] = allDirty(p);
+      st = propagate(p, grid, S, rd2, cd2);
+      if (st === 'solved') solved = grid;
+    }
+  }
+  if (!solved && st !== 'contradiction' && S.work <= S.budget && S.gwork <= S.gbudget) {
+    const [rd3, cd3] = allDirty(p);
+    solved = dfs(p, grid, S, 0, rd3, cd3, rowB, colB, null);
+  }
   G.work = S.gwork;
   return { grid: solved ?? grid, solved: !!solved, work: S.work };
 }
@@ -407,13 +473,13 @@ function solvePuzzle(p, budget, G) {
 function budgetFor(p) {
   const cells = p.w * p.h;
   if (cells <= 900) return 40000;
-  if (cells <= 2500) return 150000;
-  return 700000;
+  if (cells <= 2500) return 200000;
+  return 60000;
 }
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const G = { work: 0, budget: 1800000 };
+const G = { work: 0, budget: 750000 };
 for (const id of readdirSync(I).sort()) {
   const p = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
   const { grid, solved, work } = solvePuzzle(p, budgetFor(p), G);
